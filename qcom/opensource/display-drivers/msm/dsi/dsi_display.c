@@ -38,6 +38,24 @@ static struct dsi_display *xiaomi_primary_display;
 #define XIAOMI_POWER_MODE_DISPLAY_ON	BIT(2)
 
 static unsigned long xiaomi_dispon_start;
+static bool xiaomi_dispon_pps_pending;
+
+static void xiaomi_restore_pps(struct dsi_display *display)
+{
+	struct dsi_display_mode *mode = display->panel->cur_mode;
+	struct dsi_panel_cmd_set *pps;
+	enum dsi_cmd_set_state orig_state;
+
+	if (!mode || !mode->priv_info || !mode->priv_info->dsc_enabled)
+		return;
+
+	pps = &mode->priv_info->cmd_sets[DSI_CMD_SET_PPS];
+	orig_state = pps->state;
+	if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
+		pps->state = DSI_CMD_SET_STATE_HS;
+	dsi_panel_update_pps(display->panel);
+	pps->state = orig_state;
+}
 
 /*
  * Loading the touch firmware on TDDI panels makes the panel turn its
@@ -72,6 +90,11 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 		return;
 	}
 
+	if (xiaomi_dispon_pps_pending) {
+		xiaomi_dispon_pps_pending = false;
+		xiaomi_restore_pps(display);
+	}
+
 	rc = dsi_display_cmd_receive(display, get_power_mode,
 			sizeof(get_power_mode), &mode, 1, NULL);
 	if (rc > 0 && !(mode & XIAOMI_POWER_MODE_DISPLAY_ON)) {
@@ -79,6 +102,7 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 				mode);
 		dsi_display_cmd_transfer(NULL, display, display_on,
 				sizeof(display_on));
+		xiaomi_restore_pps(display);
 	}
 
 	if (rc > 0 && elapsed < XIAOMI_DISPON_WINDOW_MS)
@@ -95,6 +119,7 @@ static int xiaomi_touch_notifier_callback(struct notifier_block *nb,
 
 	if (event == XIAOMI_TOUCH_FW_READY_EVENT) {
 		xiaomi_dispon_start = jiffies;
+		xiaomi_dispon_pps_pending = true;
 		mod_delayed_work(system_wq, &xiaomi_display_on_work, 0);
 		return 0;
 	}
