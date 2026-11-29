@@ -25,6 +25,7 @@
 #include "dsi_parser.h"
 #include <misc/xiaomi_touch_notifier.h>
 #include <video/mipi_display.h>
+#include "sde_connector.h"
 
 extern void set_panel_name_gki(char *panel_name);
 
@@ -38,24 +39,6 @@ static struct dsi_display *xiaomi_primary_display;
 #define XIAOMI_POWER_MODE_DISPLAY_ON	BIT(2)
 
 static unsigned long xiaomi_dispon_start;
-static bool xiaomi_dispon_pps_pending;
-
-static void xiaomi_restore_pps(struct dsi_display *display)
-{
-	struct dsi_display_mode *mode = display->panel->cur_mode;
-	struct dsi_panel_cmd_set *pps;
-	enum dsi_cmd_set_state orig_state;
-
-	if (!mode || !mode->priv_info || !mode->priv_info->dsc_enabled)
-		return;
-
-	pps = &mode->priv_info->cmd_sets[DSI_CMD_SET_PPS];
-	orig_state = pps->state;
-	if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
-		pps->state = DSI_CMD_SET_STATE_HS;
-	dsi_panel_update_pps(display->panel);
-	pps->state = orig_state;
-}
 
 /*
  * Loading the touch firmware on TDDI panels makes the panel turn its
@@ -90,11 +73,6 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 		return;
 	}
 
-	if (xiaomi_dispon_pps_pending) {
-		xiaomi_dispon_pps_pending = false;
-		xiaomi_restore_pps(display);
-	}
-
 	rc = dsi_display_cmd_receive(display, get_power_mode,
 			sizeof(get_power_mode), &mode, 1, NULL);
 	if (rc > 0 && !(mode & XIAOMI_POWER_MODE_DISPLAY_ON)) {
@@ -102,7 +80,6 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 				mode);
 		dsi_display_cmd_transfer(NULL, display, display_on,
 				sizeof(display_on));
-		xiaomi_restore_pps(display);
 	}
 
 	if (rc > 0 && elapsed < XIAOMI_DISPON_WINDOW_MS)
@@ -112,6 +89,30 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 
 static DECLARE_DELAYED_WORK(xiaomi_display_on_work, xiaomi_display_on_work_fn);
 
+/*
+ * The 36_02 panels come out of the bootloader with a setup the kernel's
+ * DSC stream doesn't match, and nothing short of a full panel off and on
+ * brings them back: resending the PPS while the splash video is running
+ * doesn't take. So after taking over the splash, report the panel dead
+ * once, which makes the composer turn it off and on like a lock and
+ * unlock does, and the panel then runs on the kernel's init.
+ */
+#define XIAOMI_SPLASH_RESET_DELAY_MS	300
+
+static void xiaomi_splash_reset_work_fn(struct work_struct *work)
+{
+	struct dsi_display *display = xiaomi_primary_display;
+
+	if (!display || !display->drm_conn)
+		return;
+
+	DSI_INFO("[%s] re-initialising the panel after the splash handoff\n",
+		 display->name);
+	sde_connector_report_panel_dead(display->drm_conn);
+}
+
+static DECLARE_DELAYED_WORK(xiaomi_splash_reset_work, xiaomi_splash_reset_work_fn);
+
 static int xiaomi_touch_notifier_callback(struct notifier_block *nb,
 		unsigned long event, void *data)
 {
@@ -119,7 +120,6 @@ static int xiaomi_touch_notifier_callback(struct notifier_block *nb,
 
 	if (event == XIAOMI_TOUCH_FW_READY_EVENT) {
 		xiaomi_dispon_start = jiffies;
-		xiaomi_dispon_pps_pending = true;
 		mod_delayed_work(system_wq, &xiaomi_display_on_work, 0);
 		return 0;
 	}
@@ -8864,35 +8864,9 @@ int dsi_display_enable(struct dsi_display *display)
 	 * resource/trusted vm and hence we return early
 	 */
 	if (is_skip_op_required(display)) {
+		bool cont_splash = display->is_cont_splash_enabled;
 
 		dsi_display_config_ctrl_for_cont_splash(display);
-
-		/*
-		 * The panel still holds the PPS the bootloader sent, which
-		 * can differ from the DSC config the encoder now runs with
-		 * (the 36_02 panels use their own rate control lut), and the
-		 * panel then decodes garbage until the next full enable.
-		 * Send the kernel's PPS while the splash clocks are still on.
-		 */
-		mode = display->panel->cur_mode;
-		if (display->is_cont_splash_enabled &&
-		    mode->priv_info && mode->priv_info->dsc_enabled) {
-			struct dsi_panel_cmd_set *pps =
-				&mode->priv_info->cmd_sets[DSI_CMD_SET_PPS];
-			enum dsi_cmd_set_state orig_state = pps->state;
-
-			/*
-			 * Video-mode cont splash is already streaming HS video,
-			 * so send PPS in HS mode during blanking instead of LP.
-			 */
-			if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
-				pps->state = DSI_CMD_SET_STATE_HS;
-			rc = dsi_panel_update_pps(display->panel);
-			pps->state = orig_state;
-			if (rc)
-				DSI_ERR("[%s] splash pps update failed, rc=%d\n",
-					display->name, rc);
-		}
 
 		rc = dsi_display_splash_res_cleanup(display);
 		if (rc) {
@@ -8904,6 +8878,11 @@ int dsi_display_enable(struct dsi_display *display)
 		display->panel->panel_initialized = true;
 		DSI_DEBUG("cont splash enabled, display enable not required\n");
 		dsi_display_panel_id_notification(display);
+
+		if (cont_splash && is_panel == 0x0a &&
+		    display == xiaomi_primary_display)
+			schedule_delayed_work(&xiaomi_splash_reset_work,
+				msecs_to_jiffies(XIAOMI_SPLASH_RESET_DELAY_MS));
 
 		return 0;
 	}

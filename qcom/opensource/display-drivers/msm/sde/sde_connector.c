@@ -2835,6 +2835,14 @@ int sde_connector_esd_status(struct drm_connector *conn)
 	return ret;
 }
 
+void sde_connector_report_panel_dead(struct drm_connector *connector)
+{
+	if (!connector)
+		return;
+
+	_sde_connector_report_panel_dead(to_sde_connector(connector), false);
+}
+
 static void sde_connector_check_status_work(struct work_struct *work)
 {
 	struct sde_connector *conn;

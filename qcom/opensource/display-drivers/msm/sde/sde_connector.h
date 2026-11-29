@@ -1363,6 +1363,12 @@ int sde_connector_get_panel_vfp(struct drm_connector *connector,
  */
 int sde_connector_esd_status(struct drm_connector *connector);
 
+/**
+ * sde_connector_report_panel_dead - ask userspace to power cycle the panel
+ * @connector: Pointer to drm connector structure
+ */
+void sde_connector_report_panel_dead(struct drm_connector *connector);
+
 const char *sde_conn_get_topology_name(struct drm_connector *conn,
 		struct msm_display_topology topology);
 
