@@ -3020,6 +3020,8 @@ static int nvt_xiaomi_panel_notifier_callback(struct notifier_block *self, unsig
 		if (event == XIAOMI_PANEL_EARLY_EVENT_BLANK) {
 			if (evdata->blank == XIAOMI_PANEL_BLANK_POWERDOWN) {
 				nvt_panel_blanked = true;
+				/* Let a resume that is loading the firmware finish */
+				cancel_delayed_work_sync(&ts->resume_work);
 				if (!g_priximity_enable ||
 				    g_priximity_data < NVT_PROXIMITY_LEVEL3) {
 				NVT_LOG("g_priximity_enable is %d\n",g_priximity_enable);
@@ -3029,11 +3031,17 @@ static int nvt_xiaomi_panel_notifier_callback(struct notifier_block *self, unsig
 			} else if (evdata->blank == XIAOMI_PANEL_BLANK_UNBLANK) {
 				nvt_panel_blanked = false;
 			}
-		} else if (event == XIAOMI_PANEL_NORMAL_EVENT_BLANK) {
-			if (evdata->blank == XIAOMI_PANEL_BLANK_UNBLANK) {
-				//nvt_ts_resume(&ts->client->dev);
-				queue_delayed_work(ts->wait_workqueue,&ts->resume_work,msecs_to_jiffies(40));
-			}
+		} else if (event == XIAOMI_PANEL_EVENT_BLANK) {
+			/*
+			 * Load the firmware once the panel on commands are out.
+			 * Starting 40 ms after the normal event, as stock does,
+			 * the firmware boots around the display on command and
+			 * the panel keeps the display off until the ESD check
+			 * power cycles it. The N19 driver waits for this event.
+			 */
+			if (evdata->blank == XIAOMI_PANEL_BLANK_UNBLANK)
+				queue_delayed_work(ts->wait_workqueue,
+						   &ts->resume_work, 0);
 		}
 	}
 
