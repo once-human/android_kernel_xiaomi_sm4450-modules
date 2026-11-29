@@ -35,17 +35,41 @@ static struct dsi_display *xiaomi_primary_display;
 #define XIAOMI_DISPON_FORCE_MS		400
 #define XIAOMI_DISPON_FORCE_PERIOD_MS	8
 #define XIAOMI_DISPON_POLL_MS		20
-#define XIAOMI_DISPON_WINDOW_MS		1000
+#define XIAOMI_DISPON_FAST_WINDOW_MS	1000
+#define XIAOMI_DISPON_SLOW_POLL_MS	250
+#define XIAOMI_DISPON_WINDOW_MS		6000
 #define XIAOMI_POWER_MODE_DISPLAY_ON	BIT(2)
 
 static unsigned long xiaomi_dispon_start;
+
+static void xiaomi_restore_pps(struct dsi_display *display)
+{
+	struct dsi_display_mode *mode = display->panel->cur_mode;
+	struct dsi_panel_cmd_set *pps;
+	enum dsi_cmd_set_state orig_state;
+
+	if (!mode || !mode->priv_info || !mode->priv_info->dsc_enabled)
+		return;
+
+	/* The video stream is running, so send the PPS in HS during blanking */
+	pps = &mode->priv_info->cmd_sets[DSI_CMD_SET_PPS];
+	orig_state = pps->state;
+	if (display->config.panel_mode == DSI_OP_VIDEO_MODE)
+		pps->state = DSI_CMD_SET_STATE_HS;
+	dsi_panel_update_pps(display->panel);
+	pps->state = orig_state;
+}
 
 /*
  * Loading the touch firmware on TDDI panels makes the panel turn its
  * display off a few times shortly after it is up. Keep turning the
  * display on during that time, reading the power mode back takes a
  * frame which is long enough to see a flicker. Then watch the power
- * mode for a while in case it happens later.
+ * mode for a while in case it happens later: on the 36_02 panels it
+ * also happens a few seconds after the load, and the screen then stays
+ * black until the ESD check, 5 s after the panel came up, power cycles
+ * it. So watch past the first ESD check, less often once the first
+ * second is over.
  */
 static void xiaomi_display_on_work_fn(struct work_struct *work)
 {
@@ -76,15 +100,18 @@ static void xiaomi_display_on_work_fn(struct work_struct *work)
 	rc = dsi_display_cmd_receive(display, get_power_mode,
 			sizeof(get_power_mode), &mode, 1, NULL);
 	if (rc > 0 && !(mode & XIAOMI_POWER_MODE_DISPLAY_ON)) {
-		DSI_INFO("panel turned display off (0x%02x), turning it on\n",
-				mode);
+		DSI_INFO("panel turned display off (0x%02x) %u ms after the touch firmware, turning it on\n",
+				mode, elapsed);
 		dsi_display_cmd_transfer(NULL, display, display_on,
 				sizeof(display_on));
+		xiaomi_restore_pps(display);
 	}
 
-	if (rc > 0 && elapsed < XIAOMI_DISPON_WINDOW_MS)
+	/* A failed read doesn't end the watch, the next one may work */
+	if (elapsed < XIAOMI_DISPON_WINDOW_MS)
 		schedule_delayed_work(to_delayed_work(work),
-				msecs_to_jiffies(XIAOMI_DISPON_POLL_MS));
+			msecs_to_jiffies(elapsed < XIAOMI_DISPON_FAST_WINDOW_MS ?
+				XIAOMI_DISPON_POLL_MS : XIAOMI_DISPON_SLOW_POLL_MS));
 }
 
 static DECLARE_DELAYED_WORK(xiaomi_display_on_work, xiaomi_display_on_work_fn);
