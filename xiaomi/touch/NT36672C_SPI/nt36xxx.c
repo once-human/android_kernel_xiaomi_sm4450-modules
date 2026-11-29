@@ -65,6 +65,17 @@ static int prox_level_boost = 1;
 module_param(prox_level_boost, int, 0644);
 
 static bool nvt_panel_blanked;
+
+/*
+ * The sensor HAL turns the screen off on any level above 0: it treats a
+ * level 2 that holds as near. Keep the same line here, otherwise the panel
+ * sleeps and touch drops into gesture mode while the HAL still has the
+ * screen off for near, and the far event never comes.
+ */
+static inline bool nvt_proximity_near(int level)
+{
+	return level > NVT_PROXIMITY_LEVEL0;
+}
 extern int32_t	g_priximity_enable;
 int  g_priximity_data = -1;
 int32_t g_new_proximity_event_flag;
@@ -1645,9 +1656,10 @@ int32_t nvt_check_proximity(uint8_t input_id, uint8_t *data)
 		//NVT_LOG("proximity_state is %d\n",proximity_state);
 		if (proximity_state != g_priximity_data) {
 			NVT_LOG(" proximity state is %d, get proximity event.\n",proximity_state);
-			if ((g_priximity_data >= NVT_PROXIMITY_LEVEL3) !=
-			    (proximity_state >= NVT_PROXIMITY_LEVEL3))
-				nvt_notify_proximity_near(proximity_state >= NVT_PROXIMITY_LEVEL3);
+			if (nvt_proximity_near(g_priximity_data) !=
+			    nvt_proximity_near(proximity_state))
+				nvt_notify_proximity_near(g_priximity_enable &&
+					nvt_proximity_near(proximity_state));
 			g_priximity_data = proximity_state;
 			g_new_proximity_event_flag = 1;
 			wake_up(&proximity_switch_queue);
@@ -3023,7 +3035,7 @@ static int nvt_xiaomi_panel_notifier_callback(struct notifier_block *self, unsig
 				/* Let a resume that is loading the firmware finish */
 				cancel_delayed_work_sync(&ts->resume_work);
 				if (!g_priximity_enable ||
-				    g_priximity_data < NVT_PROXIMITY_LEVEL3) {
+				    !nvt_proximity_near(g_priximity_data)) {
 				NVT_LOG("g_priximity_enable is %d\n",g_priximity_enable);
 				nvt_ts_suspend(&ts->client->dev);
 				//queue_delayed_work(ts->wait_workqueue,&ts->suspend_work,msecs_to_jiffies(0));
